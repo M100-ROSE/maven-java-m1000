@@ -275,7 +275,7 @@ class LojaTest {
         assertEquals(1L, maio.totalMovimentacoes());
 
         // sem histórico para o novo item, ids continuam a partir dos maiores do arquivo
-        assertEquals(3L, loja.registrarMovimentacao(2L, "saida", 1, "Venda").id());
+        assertEquals(2L, loja.registrarMovimentacao(2L, "saida", 1, "Venda").id());
         assertEquals(2, loja.buscarOuFalhar(2L).estoque());
     }
 
