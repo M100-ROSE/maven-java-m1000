@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** Servidor HTTP somente com JDK (com.sun.net.httpserver). JSON montado à mão. */
@@ -44,7 +45,15 @@ public class Servidor {
     public void parar() {
         if (servidor != null) {
             servidor.stop(0);
+            if (servidor.getExecutor() instanceof ExecutorService executor) {
+                executor.shutdownNow();
+            }
         }
+    }
+
+    /** Porta efetiva (com porta 0, a porta efêmera atribuída pelo sistema). */
+    public int portaAtual() {
+        return servidor != null ? servidor.getAddress().getPort() : porta;
     }
 
     private interface Responder {
@@ -61,15 +70,36 @@ public class Servidor {
             responder.responder(200, "{\"status\":\"ok\"}");
             return;
         }
+        if ("/resumo/movimentacoes".equals(caminho)) {
+            if (!"GET".equals(metodo)) {
+                throw new RegraException("Método não permitido", 405);
+            }
+            Loja.ResumoMovimentacoes r = loja.resumirMovimentacoes(query.get("mes"));
+            responder.responder(200, resumoMovimentacoesJson(r));
+            return;
+        }
         if ("/resumo".equals(caminho)) {
             if (!"GET".equals(metodo)) {
                 throw new RegraException("Método não permitido", 405);
             }
             Loja.Resumo r = loja.resumir();
+            Loja.ResumoMovimentacoes mesCorrente = loja.resumirMovimentacoes(null);
             responder.responder(200, "{\"totalItens\":" + r.totalItens()
                     + ",\"totalUnidades\":" + r.totalUnidades()
                     + ",\"valorEstoqueCentavos\":" + r.valorEstoqueCentavos()
-                    + ",\"totalCategorias\":" + r.totalCategorias() + "}");
+                    + ",\"totalCategorias\":" + r.totalCategorias()
+                    + ",\"mesCorrente\":" + jsonTexto(mesCorrente.mes())
+                    + ",\"entradasMesCorrente\":" + r.entradasMesCorrente()
+                    + ",\"saidasMesCorrente\":" + r.saidasMesCorrente() + "}");
+            return;
+        }
+        if ("/movimentacoes".equals(caminho)) {
+            if (!"GET".equals(metodo)) {
+                throw new RegraException("Método não permitido", 405);
+            }
+            Long itemId = parseItemIdQuery(query.get("itemId"));
+            List<Loja.Movimentacao> movs = loja.listarMovimentacoes(query.get("tipo"), itemId);
+            responder.responder(200, movimentacoesJson(movs));
             return;
         }
         if ("/itens".equals(caminho)) {
@@ -96,7 +126,28 @@ public class Servidor {
             throw new RegraException("Método não permitido", 405);
         }
         if (caminho.startsWith("/itens/")) {
-            long id = parseId(caminho.substring("/itens/".length()));
+            String resto = caminho.substring("/itens/".length());
+            String[] partes = resto.split("/", -1);
+            if (partes.length == 2 && "movimentacoes".equals(partes[1])) {
+                long itemId = parseId(partes[0]);
+                if ("GET".equals(metodo)) {
+                    responder.responder(200, movimentacoesJson(loja.listarMovimentacoesDoItem(itemId)));
+                    return;
+                }
+                if ("POST".equals(metodo)) {
+                    String corpo = ler(corpoStream);
+                    Loja.Movimentacao mov = loja.registrarMovimentacao(itemId,
+                            extrairTexto(corpo, "tipo"), extrairInt(corpo, "quantidade"),
+                            extrairTextoOpcional(corpo, "motivo"));
+                    responder.responder(201, movimentacaoJson(mov));
+                    return;
+                }
+                throw new RegraException("Método não permitido", 405);
+            }
+            if (partes.length != 1) {
+                throw new RegraException("Rota não encontrada", 404);
+            }
+            long id = parseId(partes[0]);
             if ("GET".equals(metodo)) {
                 responder.responder(200, itemJson(loja.buscarOuFalhar(id)));
                 return;
@@ -134,6 +185,46 @@ public class Servidor {
                 + ",\"precoCentavos\":" + item.precoCentavos()
                 + ",\"estoque\":" + item.estoque()
                 + ",\"criadoEm\":" + jsonTexto(item.criadoEm()) + "}";
+    }
+
+    private static String movimentacaoJson(Loja.Movimentacao m) {
+        return "{\"id\":" + m.id()
+                + ",\"itemId\":" + m.itemId()
+                + ",\"tipo\":" + jsonTexto(m.tipo())
+                + ",\"quantidade\":" + m.quantidade()
+                + ",\"motivo\":" + jsonTexto(m.motivo())
+                + ",\"criadoEm\":" + jsonTexto(m.criadoEm()) + "}";
+    }
+
+    private static String movimentacoesJson(List<Loja.Movimentacao> movs) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < movs.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(movimentacaoJson(movs.get(i)));
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static String resumoMovimentacoesJson(Loja.ResumoMovimentacoes r) {
+        return "{\"mes\":" + jsonTexto(r.mes())
+                + ",\"entradas\":" + r.entradas()
+                + ",\"saidas\":" + r.saidas()
+                + ",\"saldo\":" + r.saldo()
+                + ",\"totalMovimentacoes\":" + r.totalMovimentacoes() + "}";
+    }
+
+    private static Long parseItemIdQuery(String valor) {
+        if (valor == null || valor.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            return Long.valueOf(valor.trim());
+        } catch (NumberFormatException e) {
+            throw new RegraException("itemId inválido", 400);
+        }
     }
 
     static String jsonTexto(String valor) {
@@ -232,6 +323,14 @@ public class Servidor {
         throw new RegraException("JSON inválido", 400);
     }
 
+    /** Campo texto opcional: ausente vira null; presente inválido continua 400. */
+    static String extrairTextoOpcional(String corpo, String campo) {
+        if (corpo == null || corpo.indexOf("\"" + campo + "\"") < 0) {
+            return null;
+        }
+        return extrairTexto(corpo, campo);
+    }
+
     static long extrairLong(String corpo, String campo) {
         int idx = corpo.indexOf("\"" + campo + "\"");
         if (idx < 0) {
@@ -251,6 +350,12 @@ public class Servidor {
         }
         if (inicio == i) {
             throw new RegraException("Campo deve ser número inteiro: " + campo, 400);
+        }
+        if (i < corpo.length()) {
+            char proximo = corpo.charAt(i);
+            if (proximo == '.' || proximo == 'e' || proximo == 'E') {
+                throw new RegraException("Campo deve ser número inteiro: " + campo, 400);
+            }
         }
         try {
             return Long.parseLong(corpo.substring(inicio, i));
