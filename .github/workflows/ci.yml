@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build da imagem (roda os testes no build)
+        run: docker build -t estoque-api:test .
+
+      - name: Sobe o container
+        run: |
+          docker run -d --name estoque-api-test -p 8080:8080 estoque-api:test
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:8080/saude; then break; fi
+            sleep 2
+          done
+
+      - name: Smoke test
+        run: |
+          curl -fs http://localhost:8080/saude
+          curl -fs -X POST http://localhost:8080/itens -H 'Content-Type: application/json' \
+            -d '{"nome":"Teclado","categoria":"Periféricos","precoCentavos":19990,"estoque":10}'
+          curl -fs http://localhost:8080/itens
+          curl -fs http://localhost:8080/resumo
+
+      - name: Logs em caso de falha
+        if: failure()
+        run: docker logs estoque-api-test || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f estoque-api-test || true
+          docker rmi estoque-api:test || true
